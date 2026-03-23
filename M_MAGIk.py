@@ -6,6 +6,7 @@ import math
 
 total_kcovered_points = 0
 total_covered_points = 0
+total_displacement = 0  # tracks cumulative movement cost
 
 
 # sensor class
@@ -16,6 +17,8 @@ class Sensor:
         self.sensing_range = sensing_range
         self.com_range = com_range
         self.active = True
+        self.origin_x = x  # track original position for displacement cost
+        self.origin_y = y
 
     # moves sensor to its position + dx and dy
     def move(self, dx, dy):
@@ -32,6 +35,10 @@ class Sensor:
     def is_neighbor(self, other_sensor_x, other_sensor_y):
         distance = ((self.x - other_sensor_x)**2 + (self.y - other_sensor_y)**2)**0.5
         return distance <= self.com_range
+
+    # total displacement from original position
+    def displacement(self):
+        return math.sqrt((self.x - self.origin_x)**2 + (self.y - self.origin_y)**2)
 
 
 #environment class
@@ -116,7 +123,7 @@ def calculate_connectivity_score(sensors, com_range):
     return connectivity_score
 
 
-def eval_genomes(initial_sol, k):
+def eval_genomes(initial_sol, k, d_max):
     global total_covered_points
     global total_kcovered_points
 
@@ -140,13 +147,15 @@ def eval_genomes(initial_sol, k):
             for sensor in best_scenario.sensor_list:
                 new_sensor = Sensor(sensor.x, sensor.y, sensor.sensing_range, sensor.com_range)
                 new_sensor.active = sensor.active
+                new_sensor.origin_x = sensor.origin_x  # preserve displacement tracking
+                new_sensor.origin_y = sensor.origin_y
                 environment.sensor_list.append(new_sensor)
                 if new_sensor.active:
                     environment.active_sensor_list.append(new_sensor)
 
 
-            # mutate
-            mutate_sensors(environment, mutation_rate)
+            # mutate (now includes MOVE)
+            mutate_sensors(environment, mutation_rate, k, d_max)
 
             # do changes to current environment
             for sensor in environment.sensor_list:
@@ -170,17 +179,23 @@ def eval_genomes(initial_sol, k):
     return best_scenario
 
 
-def mutate_sensors(environment, mutation_rate):
-    # number of sensors that will be mutated
+def mutate_sensors(environment, mutation_rate, k, d_max):
+    # total mutation budget
     number_mutations = math.ceil(len(environment.sensor_list) * mutation_rate)
-    # threshold of on sensors
-    threshold = number_mutations / 2 - 1 if number_mutations % 2 == 0 else math.floor(number_mutations / 2)
-    
+
+    # split budget across ON/OFF and MOVE
+    # allocate ~1/3 to MOVE, remainder to ON/OFF (at least 1 each when budget allows)
+    num_move = max(1, number_mutations // 3) if number_mutations >= 3 else 0
+    num_on_off = number_mutations - num_move
+
+    # --- ON/OFF mutations (original logic, using reduced budget) ---
+    threshold = num_on_off / 2 - 1 if num_on_off % 2 == 0 else math.floor(num_on_off / 2)
+
     random.shuffle(environment.sensor_list)
-    
+
     num_turned_on = 0
-    
-    for selected_sensor in range(number_mutations):
+
+    for selected_sensor in range(num_on_off):
         if num_turned_on < threshold:
             sensor = environment.sensor_list[selected_sensor]
         else:
@@ -192,7 +207,7 @@ def mutate_sensors(environment, mutation_rate):
 
         # mutate
         sensor.active = not sensor.active
-        
+
         # if sensor turned ON
         if sensor.active:
             environment.active_sensor_list.append(sensor)
@@ -202,7 +217,98 @@ def mutate_sensors(environment, mutation_rate):
         else:
             if sensor in environment.active_sensor_list:
                 environment.active_sensor_list.remove(sensor)
+
+    # --- MOVE mutations ---
+    if num_move > 0 and environment.active_sensor_list:
+        _apply_move_mutations(environment, num_move, k, d_max)
+
     return environment.sensor_list
+
+
+def _apply_move_mutations(environment, num_move, k, d_max):
+    """Select active sensors and attempt to move them to positions that
+    improve under-covered area without breaking connectivity."""
+
+    num_candidates = 8  # candidate positions sampled per sensor
+
+    # pick sensors to attempt moving (random sample from active list)
+    movers = random.sample(
+        environment.active_sensor_list,
+        min(num_move, len(environment.active_sensor_list))
+    )
+
+    # snapshot connectivity before any moves
+    baseline_connectivity = calculate_connectivity_score(
+        environment.sensor_list, environment.sensor_list[0].com_range
+    )
+
+    for sensor in movers:
+        best_pos = None
+        best_score = _coverage_gap_score(sensor, environment, k)
+
+        # sample N candidate positions within d_max radius
+        for _ in range(num_candidates):
+            angle = random.uniform(0, 2 * math.pi)
+            radius = random.uniform(0, d_max)
+            candidate_x = sensor.x + radius * math.cos(angle)
+            candidate_y = sensor.y + radius * math.sin(angle)
+
+            # clamp to environment bounds
+            candidate_x = max(0, min(environment.width - 1, candidate_x))
+            candidate_y = max(0, min(environment.height - 1, candidate_y))
+
+            # score candidate: how much under-covered area does it help?
+            candidate_score = _coverage_gap_score_at(
+                candidate_x, candidate_y, sensor.sensing_range, environment, k
+            )
+
+            # lower gap score = better; only consider if strictly better
+            if candidate_score < best_score:
+                # temporarily move sensor to check connectivity
+                old_x, old_y = sensor.x, sensor.y
+                sensor.x, sensor.y = candidate_x, candidate_y
+
+                new_connectivity = calculate_connectivity_score(
+                    environment.sensor_list, sensor.com_range
+                )
+
+                # accept only if connectivity not worsened
+                if new_connectivity >= baseline_connectivity:
+                    best_pos = (candidate_x, candidate_y)
+                    best_score = candidate_score
+
+                # revert for now — apply best at end
+                sensor.x, sensor.y = old_x, old_y
+
+        # apply the best valid move found
+        if best_pos is not None:
+            sensor.x, sensor.y = best_pos
+
+
+def _coverage_gap_score(sensor, environment, k):
+    """Count cells in sensor's current range that are under-covered (< k).
+    Lower = better coverage in this sensor's neighborhood."""
+    gap = 0
+    sr = sensor.sensing_range
+    for i in range(int(max(0, sensor.y - sr)), int(min(environment.height, sensor.y + sr))):
+        for j in range(int(max(0, sensor.x - sr)), int(min(environment.width, sensor.x + sr))):
+            if sensor.is_point_covered(j, i):
+                if environment.grid[i][j] < k:
+                    gap += 1
+    return gap
+
+
+def _coverage_gap_score_at(cx, cy, sensing_range, environment, k):
+    """Count cells that would be under-covered (< k) in the neighborhood
+    of a hypothetical sensor at (cx, cy). Lower = better."""
+    gap = 0
+    for i in range(int(max(0, cy - sensing_range)), int(min(environment.height, cy + sensing_range))):
+        for j in range(int(max(0, cx - sensing_range)), int(min(environment.width, cx + sensing_range))):
+            dist = math.sqrt((cx - j)**2 + (cy - i)**2)
+            if dist <= sensing_range:
+                if environment.grid[i][j] < k:
+                    gap += 1
+    return gap
 
 
 # caclulates fitness of scenarios after 
@@ -215,6 +321,12 @@ def calculate_fitness(sensors, environment, k):
 
     inactivity = (len(sensors) - environment.active_sensor_count) / len(sensors)
 
+    # mobility cost: average displacement normalized by max possible (diagonal)
+    max_displacement = math.sqrt(environment.width**2 + environment.height**2)
+    total_disp = sum(s.displacement() for s in sensors if s.active)
+    avg_displacement = total_disp / max(1, environment.active_sensor_count)
+    mobility_cost = avg_displacement / max_displacement  # 0 to 1
+
     if connectivity_score == 1.0:
         connectivity_score *= 100
     if k_coverage_rate == 1.0:
@@ -223,14 +335,15 @@ def calculate_fitness(sensors, environment, k):
     fitness_score = (
         connectivity_score * 0.47 +
         k_coverage_rate * 0.52 +
-        inactivity * 1
+        inactivity * 1 -
+        mobility_cost * 0.3  # penalize movement, lower weight than inactivity
     )
 
     #print(connectivity_score, k_coverage_rate, environment.active_sensor_count, fitness_score)
     return fitness_score
 
 
-def main(k, num_sensors, sensing_range, com_range, scenario_dimensions):
+def main(k, num_sensors, sensing_range, com_range, scenario_dimensions, d_max=5.0):
     global total_covered_points
     global total_kcovered_points
 
@@ -264,7 +377,7 @@ def main(k, num_sensors, sensing_range, com_range, scenario_dimensions):
 
         initalized_fitness = calculate_fitness(initialized_environment.sensor_list, initialized_environment, k)
     
-    return eval_genomes(initialized_environment, k).active_sensor_count
+    return eval_genomes(initialized_environment, k, d_max).active_sensor_count
 
 
 #gama comparison
@@ -365,5 +478,3 @@ print(f"test9_3: {test9_3}")
 print(f"test9_4: {test9_4}")
 print(f"test9_5: {test9_5}")
 print(f"test9_1: {test9_6}")
-
-
